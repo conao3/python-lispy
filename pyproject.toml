@@ -5,6 +5,7 @@ description = ""
 authors = ["Naoya Yamashita <conao3@gmail.com>"]
 license = "Apache-2.0"
 readme = "README.md"
+packages = [{ include = "lis.py" }]
 
 [tool.poetry.dependencies]
 python = "^3.12"

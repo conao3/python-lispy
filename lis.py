@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import logging
+import argparse
 import math
 import operator
-import readline  # type: ignore
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from typing import Self
 
@@ -20,7 +21,7 @@ def trap[T](fn: Callable[[], T]) -> tuple[T, None] | tuple[None, Exception]:
     try:
         return (fn(), None)
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         return (None, e)
 
 
@@ -38,6 +39,10 @@ class Procedure:
         self.parms, self.body, self.env = parms, body, env
 
     def __call__(self, *args: Value) -> Value:
+        expected = len(self.parms)
+        if len(args) != expected:
+            noun = "argument" if expected == 1 else "arguments"
+            raise TypeError(f"lambda: expected {expected} {noun}, got {len(args)}")
         return eval(self.body, Env(self.parms, args, self.env))
 
 
@@ -47,9 +52,28 @@ type Value = int | float | Symbol | list[Value] | Callable[..., Value] | Procedu
 ################ Parsing: parse, tokenize, and read_from_tokens
 
 
+class _IncompleteExpression(SyntaxError):
+    pass
+
+
 def parse(program: str) -> Value:
-    "Read a Scheme expression from a string."
-    return read_from_tokens(tokenize(program))
+    "Read exactly one Scheme expression from a string."
+    tokens = tokenize(program)
+    expression, end = _read_expression(tokens, 0)
+    if end != len(tokens):
+        raise SyntaxError("trailing tokens after expression")
+    return expression
+
+
+def parse_many(program: str) -> list[Value]:
+    "Read all Scheme expressions from a string, in source order."
+    tokens = tokenize(program)
+    expressions = []
+    index = 0
+    while index < len(tokens):
+        expression, index = _read_expression(tokens, index)
+        expressions.append(expression)
+    return expressions
 
 
 def tokenize(s: str) -> list[str]:
@@ -58,26 +82,30 @@ def tokenize(s: str) -> list[str]:
 
 
 def read_from_tokens(tokens: list[str]) -> Value:
-    "Read an expression from a sequence of tokens."
-    if len(tokens) == 0:
-        raise SyntaxError("unexpected EOF while reading")
+    "Read one expression, removing its tokens from the input list."
+    expression, end = _read_expression(tokens, 0)
+    del tokens[:end]
+    return expression
 
-    token = tokens.pop(0)
 
-    if "(" == token:
-        lst: list[Value] = []
+def _read_expression(tokens: list[str], start: int) -> tuple[Value, int]:
+    stack: list[list[Value]] = []
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if token == "(":
+            stack.append([])
+            continue
+        if token == ")":
+            if not stack:
+                raise SyntaxError("unexpected )")
+            expression = stack.pop()
+        else:
+            expression = atom(token)
+        if not stack:
+            return expression, index + 1
+        stack[-1].append(expression)
 
-        while tokens[0] != ")":
-            lst.append(read_from_tokens(tokens))
-
-        tokens.pop(0)  # pop off ')'
-
-        return lst
-
-    elif ")" == token:
-        raise SyntaxError("unexpected )")
-
-    return atom(token)
+    raise _IncompleteExpression("unexpected EOF while reading")
 
 
 def atom(token: str) -> Any:
@@ -128,7 +156,9 @@ def standard_env() -> Env:
             "min": min,
             "not": operator.not_,
             "null?": lambda x: x == [],
-            "number?": lambda x: isinstance(x, int, float),
+            "number?": lambda x: (
+                isinstance(x, (int, float)) and not isinstance(x, bool)
+            ),
             "procedure?": callable,
             "round": round,
             "symbol?": lambda x: isinstance(x, Symbol),
@@ -166,18 +196,49 @@ global_env = standard_env()
 ################ Interaction: A REPL
 
 
+def _print_error(error: Exception) -> None:
+    name = "SyntaxError" if isinstance(error, SyntaxError) else type(error).__name__
+    print(f"{name}: {error}", file=sys.stderr)
+
+
 def repl(prompt: str = "lis.py> ") -> None:
-    "A prompt-read-eval-print loop."
+    "A prompt-read-eval-print loop with continuation for unfinished expressions."
+    try:
+        import readline  # noqa: F401
+    except ImportError:
+        pass  # Line editing is optional.
+
+    lines: list[str] = []
+    incomplete: _IncompleteExpression | None = None
     while True:
         try:
-            val = eval(parse(input(prompt)))
-            print(lispstr(val))
-
-        except (KeyboardInterrupt, EOFError):
+            line = input("...> " if lines else prompt)
+        except EOFError:
+            if incomplete is not None:
+                _print_error(incomplete)
+            break
+        except KeyboardInterrupt:
             break
 
-        except Exception as e:
-            logging.exception(e)
+        if not lines and not line.strip():
+            continue
+        lines.append(line)
+        try:
+            expression = parse("\n".join(lines))
+        except _IncompleteExpression as error:
+            incomplete = error
+            continue
+        except SyntaxError as error:
+            _print_error(error)
+        else:
+            try:
+                print(lispstr(eval(expression)))
+            except KeyboardInterrupt:
+                break
+            except Exception as error:  # noqa: BLE001
+                _print_error(error)
+        lines.clear()
+        incomplete = None
 
 
 def lispstr(exp: Value) -> str:
@@ -191,6 +252,13 @@ def lispstr(exp: Value) -> str:
 ################ eval
 
 
+def _require_form_arguments(form: list[Value], count: int) -> None:
+    actual = len(form) - 1
+    if actual != count:
+        noun = "argument" if count == 1 else "arguments"
+        raise SyntaxError(f"{form[0]}: expected {count} {noun}, got {actual}")
+
+
 def eval(x: Value, env: Env = global_env) -> Value:
     "Evaluate an expression in an environment."
     if isinstance(x, Symbol):  # variable reference
@@ -199,39 +267,77 @@ def eval(x: Value, env: Env = global_env) -> Value:
     elif not isinstance(x, list):  # constant literal
         return x
 
+    elif not x:
+        raise SyntaxError("cannot evaluate an empty list")
+
     elif x[0] == "quote":  # (quote exp)
+        _require_form_arguments(x, 1)
         _, exp = x
         return exp
 
     elif x[0] == "if":  # (if test conseq alt)
+        _require_form_arguments(x, 3)
         _, test, conseq, alt = x
         exp = conseq if eval(test, env) else alt
         return eval(exp, env)
 
     elif x[0] == "define":  # (define var exp)
+        _require_form_arguments(x, 2)
         _, var, exp = x
-        assert isinstance(var, Symbol), "can only define symbols"
+        if not isinstance(var, Symbol):
+            raise SyntaxError("can only define symbols")  # noqa: TRY004
         val = eval(exp, env)
         env[var] = val
         return val
 
     elif x[0] == "set!":  # (set! var exp)
+        _require_form_arguments(x, 2)
         _, var, exp = x
-        assert isinstance(var, Symbol), "can only set! symbols"
+        if not isinstance(var, Symbol):
+            raise SyntaxError("can only set! symbols")  # noqa: TRY004
         val = eval(exp, env)
         env.find(var)[var] = val
         return val
 
     elif x[0] == "lambda":  # (lambda (var...) body)
+        _require_form_arguments(x, 2)
         _, parms, body = x
+        if not isinstance(parms, list) or not all(isinstance(p, Symbol) for p in parms):
+            raise SyntaxError("lambda parameters must be a list of symbols")
+        if len(parms) != len(set(parms)):
+            raise SyntaxError("lambda parameters must be distinct")
         return Procedure(parms, body, env)
 
     proc = eval(x[0], env)
-    assert callable(proc), f"{x[0]} is not callable"
+    if not callable(proc):
+        raise TypeError(f"{lispstr(x[0])} is not callable")
 
     args = [eval(exp, env) for exp in x[1:]]
     return proc(*args)
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the Lispy interpreter.")
+    parser.add_argument("source", nargs="?", help="Lisp file to run, or - for stdin")
+    options = parser.parse_args(argv)
+    if options.source is None:
+        repl()
+        return 0
+
+    try:
+        program = (
+            sys.stdin.read()
+            if options.source == "-"
+            else Path(options.source).read_text(encoding="utf-8")
+        )
+        env = standard_env()
+        for expression in parse_many(program):
+            print(lispstr(eval(expression, env)))
+    except Exception as error:  # noqa: BLE001
+        _print_error(error)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    repl()
+    sys.exit(main())

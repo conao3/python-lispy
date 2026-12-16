@@ -14,22 +14,40 @@ The source is derived from [lis.py](https://norvig.com/lis.py) (as of 2023-12-01
 
 ## Installation
 
-```bash
-poetry install
-```
+The interpreter requires Python 3.12 or newer and has no runtime dependencies.
+You can run `lis.py` directly from the checkout. Poetry is optional for running
+the interpreter and is used to install development tools.
 
 ## Usage
 
 Start the interactive REPL:
 
 ```bash
-poetry run python lis.py
+python3 lis.py
 ```
+
+Enter one expression at a time. An unfinished expression continues at the
+`...>` prompt, so it can span multiple lines. Ctrl-D or Ctrl-C exits.
+
+Run a UTF-8 file or read a script from standard input:
+
+```bash
+python3 lis.py program.lisp
+printf '(define x 3)\n(* x x)\n' | python3 lis.py -
+```
+
+In script mode, expressions share one environment and their results are printed
+one per line, with no prompts. A syntax error prevents the script from running;
+an evaluation error stops it at the failing expression. Both exit with status 1.
+
+For Python callers, `lis.parse(text)` reads exactly one expression,
+`lis.parse_many(text)` reads zero or more, and `lis.eval(expression, env)`
+evaluates an expression. Use `lis.standard_env()` to start an independent session.
 
 ## Examples
 
 ```lisp
-$ poetry run python lis.py
+$ python3 lis.py
 lis.py> (define circle-area (lambda (r) (* pi (* r r))))
 <__main__.Procedure object at 0x102ab4f20>
 lis.py> (circle-area 3)
@@ -82,10 +100,18 @@ lis.py> (map fib (range 0 20))
 
 ## Development
 
-Install pre-commit hooks before making changes:
+Run the standard-library test suite with no additional dependencies:
 
 ```bash
+python3 -m unittest discover -s tests -v
+```
+
+To install and run the repository's pre-commit hooks:
+
+```bash
+poetry install
 poetry run pre-commit install
+poetry run pre-commit run --all-files
 ```
 
 ## License
